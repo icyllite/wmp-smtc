@@ -36,13 +36,13 @@ get from releases, unzip and open cmd as admin and register the dll
 x86:
 
 ```cmd
-%SystemRoot%\SysWOW64\regsvr32.exe "wmp_smtc_x64.dll"
+%SystemRoot%\SysWOW64\regsvr32.exe "wmp_smtc_x86.dll"
 ```
 
 x64:
 
 ```cmd
-%SystemRoot%\System32\regsvr32.exe "wmp_smtc_x86.dll"
+%SystemRoot%\System32\regsvr32.exe "wmp_smtc_x64.dll"
 ```
 
 to uninstall, same thing with `/u`:
