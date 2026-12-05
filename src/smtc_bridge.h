@@ -36,6 +36,7 @@ typedef struct SmtcMetadata {
   const wchar_t *artist;
   const wchar_t *album;
   const wchar_t *album_artist;
+  const wchar_t *genre;
   UINT32 track_number;
   double duration_sec;
   double position_sec;

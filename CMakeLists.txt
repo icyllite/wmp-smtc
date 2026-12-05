@@ -40,6 +40,7 @@ target_link_libraries(wmp_smtc PRIVATE
     runtimeobject
     user32
     advapi32
+    comctl32
 )
 
 set_target_properties(wmp_smtc PROPERTIES

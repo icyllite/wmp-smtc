@@ -1,8 +1,10 @@
+#include <windows.h>
+#include <commctrl.h>
+#include <math.h>
 #include <oaidl.h>
 #include <ocidl.h>
 #include <shlwapi.h>
 #include <wchar.h>
-#include <windows.h>
 #include <wmp.h>
 #include <wmpids.h>
 
@@ -73,10 +75,14 @@ typedef struct WmpSmtcPlugin {
 
   HWND hwndHelper;
   HWND hwndSmtcOwner;
+  HWND hwndSubclassed;
   SmtcBridge *smtc;
   WMPPlayState lastPlayState;
   wchar_t lastSourceUrl[MAX_PATH];
   wchar_t lastTitle[512];
+  double lastPosSec;
+  double lastDurationSec;
+  ULONGLONG lastPosTickMs;
 } WmpSmtcPlugin;
 
 static WmpSmtcPlugin *PluginFromEvents(IDispatch *This) {
@@ -238,6 +244,7 @@ static void SyncFromWmp(WmpSmtcPlugin *self) {
   wchar_t artist[512] = {0};
   wchar_t album[512] = {0};
   wchar_t albumArtist[512] = {0};
+  wchar_t genre[512] = {0};
   wchar_t trackBuf[64] = {0};
   wchar_t mediaType[64] = {0};
   wchar_t collectionId[128] = {0};
@@ -271,6 +278,7 @@ static void SyncFromWmp(WmpSmtcPlugin *self) {
     TryGetMediaAttr(pMedia, L"WM/AlbumTitle", album, ARRAYSIZE(album));
     TryGetMediaAttr(pMedia, L"WM/AlbumArtist", albumArtist,
                     ARRAYSIZE(albumArtist));
+    TryGetMediaAttr(pMedia, L"WM/Genre", genre, ARRAYSIZE(genre));
 
     static const wchar_t *const kArtistAttrs[] = {
         L"WM/AlbumArtist", L"Author",      L"WM/Composer",
@@ -319,13 +327,40 @@ static void SyncFromWmp(WmpSmtcPlugin *self) {
   meta.artist = artist;
   meta.album = album;
   meta.album_artist = albumArtist;
+  meta.genre = genre;
   meta.thumbnail_path = thumbPath[0] ? thumbPath : NULL;
 
   wcsncpy_s(self->lastSourceUrl, ARRAYSIZE(self->lastSourceUrl), sourceUrl,
             _TRUNCATE);
   wcsncpy_s(self->lastTitle, ARRAYSIZE(self->lastTitle), title, _TRUNCATE);
+  self->lastPosSec = meta.position_sec;
+  self->lastDurationSec = meta.duration_sec;
+  self->lastPosTickMs = GetTickCount64();
 
   SmtcBridge_Update(self->smtc, &meta);
+}
+
+#define WMP_SMTC_SUBCLASS_ID 0x534D5443u
+
+static LRESULT CALLBACK WmpAppSubclassProc(HWND hwnd, UINT uMsg, WPARAM wParam,
+                                           LPARAM lParam, UINT_PTR uIdSubclass,
+                                           DWORD_PTR dwRefData) {
+  (void)uIdSubclass;
+  WmpSmtcPlugin *self = (WmpSmtcPlugin *)dwRefData;
+  if (uMsg == WM_APPCOMMAND && self && self->smtc) {
+    switch (GET_APPCOMMAND_LPARAM(lParam)) {
+    case APPCOMMAND_MEDIA_PLAY:
+    case APPCOMMAND_MEDIA_PAUSE:
+    case APPCOMMAND_MEDIA_PLAY_PAUSE:
+    case APPCOMMAND_MEDIA_STOP:
+    case APPCOMMAND_MEDIA_PREVIOUSTRACK:
+    case APPCOMMAND_MEDIA_NEXTTRACK:
+      return TRUE;
+    default:
+      break;
+    }
+  }
+  return DefSubclassProc(hwnd, uMsg, wParam, lParam);
 }
 
 static void EnsureSmtcBound(WmpSmtcPlugin *self) {
@@ -334,12 +369,21 @@ static void EnsureSmtcBound(WmpSmtcPlugin *self) {
 
   HWND wmpWnd = FindCurrentProcessWmpWindow();
   if (wmpWnd && wmpWnd != self->hwndSmtcOwner) {
+    if (self->hwndSubclassed) {
+      RemoveWindowSubclass(self->hwndSubclassed, WmpAppSubclassProc,
+                           WMP_SMTC_SUBCLASS_ID);
+      self->hwndSubclassed = NULL;
+    }
     if (self->smtc) {
       SmtcBridge_Destroy(self->smtc);
       self->smtc = NULL;
     }
     self->smtc = SmtcBridge_Create(self->hwndHelper, WM_APP_SMTC_CMD, wmpWnd);
     self->hwndSmtcOwner = wmpWnd;
+    if (SetWindowSubclass(wmpWnd, WmpAppSubclassProc, WMP_SMTC_SUBCLASS_ID,
+                          (DWORD_PTR)self)) {
+      self->hwndSubclassed = wmpWnd;
+    }
     OutputDebugStringW(L"[wmp_smtc] Bound SMTC to WMPlayerApp window\n");
     SyncFromWmp(self);
   } else if (!self->smtc) {
@@ -352,7 +396,7 @@ static void EnsureSmtcBound(WmpSmtcPlugin *self) {
   }
 }
 
-static void SyncTimelineFromWmp(WmpSmtcPlugin *self) {
+static void SyncTimelineFromWmp(WmpSmtcPlugin *self, BOOL forceUpdate) {
   if (!self || !self->pCore)
     return;
 
@@ -410,6 +454,18 @@ static void SyncTimelineFromWmp(WmpSmtcPlugin *self) {
     IWMPMedia_Release(pMedia);
   }
 
+  if (!forceUpdate && self->lastPlayState == wmppsPlaying) {
+    ULONGLONG nowMs = GetTickCount64();
+    double elapsedSec = (double)(nowMs - self->lastPosTickMs) / 1000.0;
+    double expectedPos = self->lastPosSec + elapsedSec;
+    if (fabs(pos - expectedPos) < 1.5 && fabs(dur - self->lastDurationSec) < 0.5) {
+      return;
+    }
+  }
+
+  self->lastPosSec = pos;
+  self->lastDurationSec = dur;
+  self->lastPosTickMs = GetTickCount64();
   SmtcBridge_UpdateTimeline(self->smtc, pos, dur);
 }
 
@@ -444,7 +500,7 @@ static void HandleSmtcCommand(WmpSmtcPlugin *self, SmtcCommand cmd) {
     double seekSec = SmtcBridge_ConsumePendingSeekSec(self->smtc);
     if (seekSec >= 0.0) {
       IWMPControls_put_currentPosition(pControls, seekSec);
-      SyncTimelineFromWmp(self);
+      SyncTimelineFromWmp(self, TRUE);
     }
     break;
   }
@@ -472,7 +528,7 @@ static LRESULT CALLBACK HelperWndProc(HWND hwnd, UINT msg, WPARAM wParam,
     return 0;
   case WM_TIMER:
     if (self && wParam == TIMER_TIMELINE_ID) {
-      SyncTimelineFromWmp(self);
+      SyncTimelineFromWmp(self, FALSE);
     }
     return 0;
   default:
@@ -583,7 +639,7 @@ Events_Invoke(IDispatch *This, DISPID dispIdMember, REFIID riid, LCID lcid,
     SyncFromWmp(self);
     break;
   case DISPID_WMPCOREEVENT_POSITIONCHANGE:
-    SyncTimelineFromWmp(self);
+    SyncTimelineFromWmp(self, TRUE);
     break;
   default:
     break;
@@ -612,6 +668,12 @@ static void TeardownPluginCore(WmpSmtcPlugin *self) {
     }
     IConnectionPoint_Release(self->pConnectionPoint);
     self->pConnectionPoint = NULL;
+  }
+
+  if (self->hwndSubclassed) {
+    RemoveWindowSubclass(self->hwndSubclassed, WmpAppSubclassProc,
+                         WMP_SMTC_SUBCLASS_ID);
+    self->hwndSubclassed = NULL;
   }
 
   if (self->smtc) {

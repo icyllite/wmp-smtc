@@ -234,16 +234,44 @@ static IRasRef *LoadThumbnailFromFile(const wchar_t *path) {
   if (!path || path[0] == L'\0')
     return NULL;
 
-  IStream *pStream = NULL;
-  HRESULT hr =
-      SHCreateStreamOnFileEx(path, STGM_READ | STGM_SHARE_DENY_WRITE,
-                             FILE_ATTRIBUTE_NORMAL, FALSE, NULL, &pStream);
-  if (FAILED(hr) || !pStream) {
+  HANDLE hFile = CreateFileW(
+      path, GENERIC_READ,
+      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+  if (hFile == INVALID_HANDLE_VALUE) {
+    return NULL;
+  }
+
+  LARGE_INTEGER fileSize;
+  if (!GetFileSizeEx(hFile, &fileSize) || fileSize.QuadPart <= 0 ||
+      fileSize.QuadPart > 16 * 1024 * 1024) {
+    CloseHandle(hFile);
+    return NULL;
+  }
+
+  DWORD cbSize = (DWORD)fileSize.QuadPart;
+  BYTE *buf = (BYTE *)HeapAlloc(GetProcessHeap(), 0, cbSize);
+  if (!buf) {
+    CloseHandle(hFile);
+    return NULL;
+  }
+
+  DWORD cbRead = 0;
+  BOOL ok = ReadFile(hFile, buf, cbSize, &cbRead, NULL);
+  CloseHandle(hFile);
+  if (!ok || cbRead == 0) {
+    HeapFree(GetProcessHeap(), 0, buf);
+    return NULL;
+  }
+
+  IStream *pStream = SHCreateMemStream(buf, cbRead);
+  HeapFree(GetProcessHeap(), 0, buf);
+  if (!pStream) {
     return NULL;
   }
 
   IRas *pRas = NULL;
-  hr = CreateRandomAccessStreamOverStream(
+  HRESULT hr = CreateRandomAccessStreamOverStream(
       pStream, BSOS_DEFAULT,
       &IID___x_ABI_CWindows_CStorage_CStreams_CIRandomAccessStream,
       (void **)&pRas);
@@ -570,6 +598,38 @@ void SmtcBridge_Update(SmtcBridge *bridge, const SmtcMetadata *meta) {
             pMusic2->lpVtbl->put_AlbumTitle(pMusic2, hAlbum);
           }
           pMusic2->lpVtbl->put_TrackNumber(pMusic2, meta->track_number);
+
+          __FIVector_1_HSTRING *pGenres = NULL;
+          if (SUCCEEDED(pMusic2->lpVtbl->get_Genres(pMusic2, &pGenres)) &&
+              pGenres) {
+            pGenres->lpVtbl->Clear(pGenres);
+            if (meta->genre && meta->genre[0] != L'\0') {
+              wchar_t genreCopy[512];
+              wcsncpy_s(genreCopy, ARRAYSIZE(genreCopy), meta->genre,
+                        _TRUNCATE);
+              wchar_t *ctx = NULL;
+              wchar_t *tok = wcstok_s(genreCopy, L";", &ctx);
+              while (tok) {
+                while (*tok == L' ' || *tok == L'\t')
+                  tok++;
+                size_t len = wcslen(tok);
+                while (len > 0 &&
+                       (tok[len - 1] == L' ' || tok[len - 1] == L'\t')) {
+                  tok[--len] = L'\0';
+                }
+                if (len > 0) {
+                  HSTRING hGenre = NULL;
+                  HSTRING_HEADER hdrGenre;
+                  if (SUCCEEDED(MakeHStringRef(tok, &hGenre, &hdrGenre))) {
+                    pGenres->lpVtbl->Append(pGenres, hGenre);
+                  }
+                }
+                tok = wcstok_s(NULL, L";", &ctx);
+              }
+            }
+            pGenres->lpVtbl->Release(pGenres);
+          }
+
           pMusic2->lpVtbl->Release(pMusic2);
         }
         pMusic->lpVtbl->Release(pMusic);
